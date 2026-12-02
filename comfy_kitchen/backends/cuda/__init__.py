@@ -3169,6 +3169,8 @@ _SOL_GROUP_DIRS = 4            # split directions per pass over the features = t
 _SOL_GROUP_SAMPLES = 1024      # tokens per tree node a split direction is estimated from
 _SOL_GROUP_BASIS_ROWS = 4096   # rows the metric and the subspace are estimated from
 _SOL_GROUP_SCORE_MAX = 32766   # split scores are cosines, sorted as int16
+_SOL_SQRT_ITERS = 12           # Newton-Schulz steps for the covariance square root
+_SOL_POWER_ITERS = 20          # power steps per extracted direction
 
 
 def sol_key_order(
@@ -3210,24 +3212,64 @@ def sol_key_order(
     return order.view(batch, h, t)
 
 
+def _sym_inv_sqrt(m: torch.Tensor, iters: int) -> torch.Tensor:
+    """``m**-0.5`` for a batched SPD ``[..., n, n]``, by Newton-Schulz on the
+    trace-scaled matrix: bmm and elementwise only, so a CUDA graph can record it.
+
+    The trace gives eigenvalues in (0, 1], which is the range the iteration is
+    stable on. Directions with a tiny eigenvalue converge slowest, and those are
+    the ones the metric barely weights, so the truncation is harmless."""
+    n = m.shape[-1]
+    scale = m.diagonal(dim1=-2, dim2=-1).sum(-1).clamp_min(1e-30)
+    a = m / scale[..., None, None]
+    eye = torch.eye(n, device=m.device, dtype=m.dtype)
+    y = a.clone()
+    for _ in range(iters):
+        y = 0.5 * torch.bmm(y, 3.0 * eye - torch.bmm(torch.bmm(a, y), y))
+    return y / scale[..., None, None].sqrt()
+
+
+def _sym_sqrt(m: torch.Tensor, iters: int) -> torch.Tensor:
+    """``m**0.5`` up to a positive scalar: ``m @ m**-0.5``. The scalar is the
+    iteration's own scaling and cancels in the row normalization that follows."""
+    return torch.bmm(m, _sym_inv_sqrt(m, iters))
+
+
+def _top_eigvecs(g: torch.Tensor, k: int, iters: int) -> torch.Tensor:
+    """``[..., n, k]`` top-k eigenvectors of a symmetric PSD ``[..., n, n]``, in
+    descending eigenvalue order, by power iteration with deflation. Each vector
+    is only ever divided by its own norm, which is the one normalization that
+    stays exact however badly conditioned the matrix is. cuSOLVER's ``eigh``
+    cannot be captured; this is why the planner runs in graphs at all."""
+    diag = g.diagonal(dim1=-2, dim2=-1)
+    idx = diag.topk(k, dim=-1).indices                  # a start per vector: the largest diagonals
+    rest, out = g, []
+    for j in range(k):
+        v = torch.gather(rest, -1, idx[..., j, None, None].expand(*g.shape[:-1], 1))
+        v = v / v.norm(dim=-2, keepdim=True).clamp_min(1e-30)
+        for _ in range(iters):
+            v = torch.bmm(rest, v)
+            v = v / v.norm(dim=-2, keepdim=True).clamp_min(1e-30)
+        lam = torch.bmm(v.transpose(-1, -2), torch.bmm(g, v))       # [.., 1, 1], measured on g
+        out.append(v)
+        rest = rest - lam * torch.bmm(v, v.transpose(-1, -2))
+    return torch.cat(out, -1)
+
+
 def _feature_basis(qs: torch.Tensor, ks: torch.Tensor, r: int) -> torch.Tensor:
-    """``[BH, D, r]`` map from rows to grouping features: the Cholesky factor
-    of the query sample's covariance times the top-r principal directions of
-    the key sample's unit features. qs, ks: ``[BH, rows, D]`` fp32."""
+    """``[BH, D, r]`` map from rows to grouping features: the square root of the
+    query sample's covariance times the top-r principal directions of the key
+    sample's unit features. qs, ks: ``[BH, rows, D]`` fp32."""
     d = qs.shape[-1]
     qs = qs - qs.mean(1, keepdim=True)
     m2 = torch.bmm(qs.transpose(1, 2), qs) / qs.shape[1]
     # floor: a head with constant queries (zero covariance) gets the identity metric
     ridge = (1e-3 * m2.diagonal(dim1=1, dim2=2).mean(-1)).clamp_min(1e-12)
     m2 = m2 + ridge[:, None, None] * torch.eye(d, device=qs.device)
-    chol = torch.linalg.cholesky_ex(m2)[0]
+    chol = _sym_sqrt(m2, _SOL_SQRT_ITERS)
     xs = torch.nn.functional.normalize(torch.bmm(ks, chol), dim=-1)
     gram = torch.bmm(xs.transpose(1, 2), xs)
-    try:
-        vec = torch.linalg.eigh(gram)[1]
-    except torch.linalg.LinAlgError:   # fp32 can fail to converge when a head's keys span few directions
-        vec = torch.linalg.eigh(gram.double())[1].to(gram.dtype)
-    return torch.bmm(chol, vec[:, :, -r:])
+    return torch.bmm(chol, _top_eigvecs(gram, r, _SOL_POWER_ITERS))
 
 
 def _group_rows(feat: torch.Tensor) -> torch.Tensor:
@@ -3253,7 +3295,7 @@ def _group_rows(feat: torch.Tensor) -> torch.Tensor:
             cnt = (perm.view(-1, w)[:, ::stride] < n).sum(1).clamp(min=1).float()[:, None, None]
             mean = xsm.sum(1)
             gram = torch.bmm(xsm.transpose(1, 2), xsm) - (mean[:, :, None] * mean[:, None, :]) / cnt
-            dirs = torch.linalg.eigh(gram)[1][:, :, -nd:].flip(-1)
+            dirs = _top_eigvecs(gram, nd, _SOL_POWER_ITERS)
             projs = torch.bmm(xg, dirs.to(xg.dtype)).float().mul_(_SOL_GROUP_SCORE_MAX)
             projs = projs.clamp_(-_SOL_GROUP_SCORE_MAX, _SOL_GROUP_SCORE_MAX).to(torch.int16)
             score = projs[:, :, 0].masked_fill(perm.view(-1, w) == n, _SOL_GROUP_SCORE_MAX + 1)

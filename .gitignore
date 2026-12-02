@@ -15,5 +15,6 @@ uv.lock
 /.vs
 .vscode/
 .idea/
+.serena/
 *.pyd
 *.so

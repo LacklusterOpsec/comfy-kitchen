@@ -1316,3 +1316,53 @@ def test_chunked_key_order_from():
     with pytest.raises(ValueError, match="one size"):   # first call: a V scale per chunk needs equal chunks
         cuda_backend.sol_attn_chunked([qkv[:512], qkv[512:1536], qkv[1536:]], t, h, freqs, norm,
                                       key_order_from=64, **kw)
+
+
+# A captured graph bakes every tensor address: the call has to reach the kernels
+# without a host readback, a pageable copy or a cuSOLVER sync, and a replay must
+# produce the same rows the eager call did. Warmup runs on a side stream because
+# capture forbids the lazy init (cuBLAS handles, module load) a first call does.
+
+def _capture(fn):
+    """Replay ``fn`` inside a graph and return its output and the eager result."""
+    warm = torch.cuda.Stream()
+    warm.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(warm):
+        fn()
+    torch.cuda.current_stream().wait_stream(warm)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = fn()
+    graph.replay()
+    torch.cuda.synchronize()
+    return out, fn()
+
+
+@pytest.mark.skipif(not cuda_backend_available(), reason="CUDA backend required")
+def test_sol_attn_captures_a_cuda_graph():
+    """The routed path: plan, workspace, route, exact and tail all run under a replay."""
+    q, k, v = _qkv(1, 64 * 8, 2, seed=21)
+    kw = {"tau": 1.4, "topk_ratio": 0.25, "sink_blocks": [0, 1], "sink_q": [0, 1]}
+    got, eager = _capture(lambda: cuda_backend.sol_attn(q, k, v, **kw))
+    assert torch.equal(got, eager)
+
+
+@pytest.mark.skipif(not cuda_backend_available(), reason="CUDA backend required")
+def test_sol_attn_order_captures_a_cuda_graph():
+    """With order=: _check_order's readback is skipped while capturing, so the
+    launch is legal and a replay matches the eager call on the same order."""
+    q, k, v = _qkv(1, 64 * 8, 2, seed=22)
+    order = cuda_backend.sol_key_order(q, k, 64)      # planned outside the capture
+    kw = {"topk_ratio": 0.25, "sink_blocks": [0, 1], "sink_q": [0, 1], "order": order}
+    got, eager = _capture(lambda: cuda_backend.sol_attn(q, k, v, **kw))
+    assert torch.equal(got, eager)
+
+
+@pytest.mark.skipif(not cuda_backend_available(), reason="CUDA backend required")
+def test_sol_attn_key_order_from_captures_a_cuda_graph():
+    """key_order_from= plans the order inside the call, so the planner itself has
+    to be capturable: no cuSOLVER (eigh, cholesky) and no host-built index."""
+    q, k, v = _qkv(1, 64 * 8, 2, seed=23)
+    kw = {"topk_ratio": 0.25, "sink_blocks": [0, 1], "sink_q": [0, 1], "key_order_from": 64}
+    got, eager = _capture(lambda: cuda_backend.sol_attn(q, k, v, **kw))
+    assert torch.equal(got, eager)
