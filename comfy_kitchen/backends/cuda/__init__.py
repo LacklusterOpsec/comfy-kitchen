@@ -616,14 +616,23 @@ def _wrap_for_dlpack(tensor: torch.Tensor):
     return tensor.__dlpack__(stream=-1)
 
 
+def _fp8_kernel_input(x: torch.Tensor) -> torch.Tensor:
+    """The fp8 elementwise kernels read 16 bytes per vector load, so an offset view
+    of a larger tensor (`x[1:]`) has to be copied before it reaches them."""
+    if not x.is_contiguous():
+        return x.contiguous()
+    if x.data_ptr() % 16:
+        return x.clone()
+    return x
+
+
 def quantize_per_tensor_fp8(
     x: torch.Tensor, scale: torch.Tensor, output_type: torch.dtype = torch.float8_e4m3fn
 ) -> torch.Tensor:
     input_dtype_code = DTYPE_TO_CODE[x.dtype]
     output_dtype_code = DTYPE_TO_CODE[output_type]
 
-    if not x.is_contiguous():
-        x = x.contiguous()
+    x = _fp8_kernel_input(x)
 
     result_uint8 = torch.empty(x.shape, dtype=torch.uint8, device=x.device)
 
@@ -649,6 +658,8 @@ def dequantize_per_tensor_fp8(
 
     input_dtype_code = DTYPE_TO_CODE[x.dtype]
     output_dtype_code = DTYPE_TO_CODE[output_type]
+
+    x = _fp8_kernel_input(x)
 
     result = torch.empty(x.shape, dtype=output_type, device=x.device)
     numel = x.numel()
