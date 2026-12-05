@@ -286,10 +286,11 @@ class CMakeBuildExt(build_ext):
         print(f"Successfully built {ext.name}")
 
 def get_cuda_path() -> tuple[pathlib.Path, pathlib.Path] | None:
+    nvcc_name = "nvcc.exe" if os.name == "nt" else "nvcc"
     nvcc_bin = None
     cuda_home = os.getenv("CUDA_HOME")
     if cuda_home:
-        nvcc_bin = pathlib.Path(cuda_home) / "bin" / "nvcc"
+        nvcc_bin = pathlib.Path(cuda_home) / "bin" / nvcc_name
 
     if nvcc_bin is None or not nvcc_bin.is_file():
         nvcc_path = shutil.which("nvcc")
@@ -297,7 +298,7 @@ def get_cuda_path() -> tuple[pathlib.Path, pathlib.Path] | None:
             nvcc_bin = pathlib.Path(nvcc_path)
 
     if nvcc_bin is None or not nvcc_bin.is_file():
-        nvcc_bin = pathlib.Path("/usr/local/cuda/bin/nvcc")
+        nvcc_bin = pathlib.Path("/usr/local/cuda/bin") / nvcc_name
 
     if not nvcc_bin.is_file():
         return None
