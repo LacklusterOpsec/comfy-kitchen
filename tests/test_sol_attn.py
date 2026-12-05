@@ -920,13 +920,24 @@ def test_topk_budget_excludes_sinks():
 def test_topk_kernel_budget_excludes_sinks():
     """The CUDA kernels pick the top-k threshold from their own pooled scores: every query
     block routes its sinks, the budget counted over the other blocks, and at most the three
-    always-exact neighbour blocks on top."""
+    always-exact neighbour blocks on top.
+
+    A tied group at the budget boundary is kept whole, as in eager, and the proxy scores are
+    int8, so random keys tie there often enough to route a fourth block. Key block i is
+    one-hot with a distinct integer height instead: the proxy scores are exact integers, the
+    boundary cannot tie, and boundary ties stay test_topk_ties_over_select's job."""
     from comfy_kitchen.backends.eager.sol_attn import _topk_count
 
     ext, w = cuda_backend._C, _wrap
     n, h = 32, 3
     t = 64 * n
-    q, k, v = _qkv(1, t, h)
+    q = torch.ones(1, t, h, HD, device="cuda", dtype=torch.bfloat16)
+    k = torch.zeros_like(q)
+    heights = torch.randperm(90, generator=torch.Generator().manual_seed(0))[:n] + 8
+    for i in range(n):
+        k[:, i * 64:(i + 1) * 64, :, i] = heights[i].item()
+    v = torch.randn(1, t, h, HD, device="cuda", dtype=torch.bfloat16,
+                    generator=torch.Generator(device="cuda").manual_seed(0))
     p = ext.sol_attn_plan(1, t, h)
     ws = torch.empty(p["total"], dtype=torch.uint8, device="cuda")
     for sinks, n_eff in (((0, 16), 16), ((28, 40), 28), ((0, 0), 32)):
