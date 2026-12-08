@@ -230,6 +230,10 @@ class CMakeBuildExt(build_ext):
             cuda_home, nvcc_bin = cuda_paths
             cmake_args.append(f"-DCUDAToolkit_ROOT={cmake_path(cuda_home)}")
             cmake_args.append(f"-DCMAKE_CUDA_COMPILER={cmake_path(nvcc_bin)}")
+            # C++20 implies /permissive-, which trips CuTe's dependent
+            # non-type parameter-pack deduction bug on current MSVC.
+            if os.name == "nt":
+                cmake_args.append("-DCOMFY_MSVC_PERMISSIVE=ON")
 
             # FindCUDAToolkit only learned the Windows ARM64 library layout in
             # CMake 4.4. Help older CMake releases find cudart under lib/arm64;
@@ -242,7 +246,6 @@ class CMakeBuildExt(build_ext):
                         f"Windows ARM64 CUDA runtime library not found: {arm64_cudart}"
                     )
                 cmake_args.append(f"-DCUDA_CUDART={cmake_path(arm64_cudart)}")
-                cmake_args.append("-DCOMFY_MSVC_PERMISSIVE=ON")
 
         build_args = ["--config", config]
 
