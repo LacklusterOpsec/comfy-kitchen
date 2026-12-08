@@ -30,6 +30,7 @@ using namespace sol;
 
 constexpr int HD = HEAD_DIM;
 constexpr int NTHREADS = 256;
+constexpr int TOKENS = HD > 128 ? 128 : 256;   // per CTA: their rows must fit the static smem
 constexpr int LDS_PAD = HD + 16;   // must be a multiple of 16: phase 1 writes uint4
 
 template <int TT, typename E>
@@ -47,8 +48,8 @@ __global__ void vquant_transpose(const E* __restrict__ v,
     for (int idx = threadIdx.x; idx < TT * (HD / 16); idx += NTHREADS) {
         const int t = idx / (HD / 16), c16 = (idx % (HD / 16)) * 16;
         __align__(16) int8_t out[16];
-        if (t0 + t < T) {
-            const int64_t row = ord ? ord[(size_t)bh * T + t0 + t] : t0 + t;
+        const int64_t row = t0 + t >= T ? -1 : ord ? ord[(size_t)bh * T + t0 + t] : t0 + t;
+        if (row >= 0) {   // -1: past the end or an empty slot of the order
             const E* src = v + batch * sb + row * st + head * sh + c16;
             #pragma unroll
             for (int j = 0; j < 16; ++j)
@@ -95,13 +96,13 @@ void launch_sol_vtranspose(const void* v, const void* vsc, void* vT, void* vRow,
                            int B, int T, int Tp, int H,
                            int64_t sb, int64_t st, int64_t sh,
                            int elem, cudaStream_t stream, const void* ord) {
-    dim3 grid((T + 255) / 256, B * H);
+    dim3 grid((T + TOKENS - 1) / TOKENS, B * H);
     if (elem == sol::SOL_FP16)
-        vquant_transpose<256, __half><<<grid, NTHREADS, 0, stream>>>(
+        vquant_transpose<TOKENS, __half><<<grid, NTHREADS, 0, stream>>>(
             (const __half*)v, (const float*)vsc, (int8_t*)vT, (int8_t*)vRow, T, Tp, H, sb, st, sh,
             (const int32_t*)ord);
     else
-        vquant_transpose<256, __nv_bfloat16><<<grid, NTHREADS, 0, stream>>>(
+        vquant_transpose<TOKENS, __nv_bfloat16><<<grid, NTHREADS, 0, stream>>>(
             (const __nv_bfloat16*)v, (const float*)vsc, (int8_t*)vT, (int8_t*)vRow, T, Tp, H, sb, st, sh,
             (const int32_t*)ord);
 }

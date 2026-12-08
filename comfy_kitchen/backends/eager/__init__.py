@@ -9,6 +9,7 @@ __all__ = [
     "na3d",
     "window_attention",
     "sol_attn",
+    "vsa2_attn",
     "rms_adaln",
     "apply_rope",
     "apply_rope_",
@@ -88,7 +89,9 @@ from comfy_kitchen.constraints import (
     ParamConstraint,
     na3d_common_call_rule,
     sol_attn_common_call_rule,
+    sol_attn_head_dim_128_call_rule,
     sol_attn_no_row_order_call_rule,
+    vsa2_attn_common_call_rule,
     window_attention_common_call_rule,
     with_out_param,
     with_w4a8_packed_storage,
@@ -172,6 +175,7 @@ from .rope import (
     rms_rope_split_half_,
 )
 from .sol_attn import sol_attn
+from .vsa2_attn import vsa2_attn
 from .svdquant import quantize_svdquant_w4a4, scaled_mm_svdquant_w4a4
 from .w4a8_int8 import (
     dequantize_w4a8_int8_weight,
@@ -724,7 +728,16 @@ def _build_constraints() -> dict:
             "v": ParamConstraint(dtypes=standard_floats, shape_rules=(ExactDims(4),)),
         },
         default_devices=all_devices,
-        call_rules=(sol_attn_common_call_rule, sol_attn_no_row_order_call_rule),
+        call_rules=(sol_attn_common_call_rule, sol_attn_head_dim_128_call_rule, sol_attn_no_row_order_call_rule),
+    )
+    out["vsa2_attn"] = FunctionConstraints(
+        params={
+            "q": ParamConstraint(dtypes=standard_floats, shape_rules=(ExactDims(4),)),
+            "k": ParamConstraint(dtypes=standard_floats, shape_rules=(ExactDims(4),)),
+            "v": ParamConstraint(dtypes=standard_floats, shape_rules=(ExactDims(4),)),
+        },
+        default_devices=all_devices,
+        call_rules=(vsa2_attn_common_call_rule,),
     )
     out["na3d"] = FunctionConstraints(
         params={
